@@ -1,7 +1,9 @@
 // Nonogram solver: exact line solving by dynamic programming, propagation to a
 // fixed point, full probing at the root (every unknown cell tried both ways,
 // to a fixed point), placement probing on the line with the fewest consistent
-// placements, and depth-first search over the placements that survive probing.
+// placements, depth-first search over the placements that survive probing, and
+// belief-propagation decimation with backtracking for the largest puzzles
+// (where probing leaves thousands of cells unknown and the search thrashes).
 //
 // Every budget is counted in work units (one line solved, or one placement
 // enumerated, is one unit), never in wall-clock time, so two runs of the
@@ -27,12 +29,38 @@ const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 // be solvable (the hardest solved one needed ~350,000) while the puzzles
 // that resist it need far more than any budget that fits the wall.
 const PER_PUZZLE_BUDGET = 600000;
-const TOTAL_BUDGET = 1000000;
+// Raised from 1,000,000 for decimation (below): the largest puzzles need
+// ~90 BP runs after probing, and the work cap still bounds the wall well
+// under the 60 s limit at the slowest measured rate (~28 us a unit).
+const TOTAL_BUDGET = 1300000;
 // Branch on a line only when it has at most this many placements; above it,
 // branch on one of its cells instead.
 const BRANCH_MAX = 128;
 // Count placements only up to this many; a line above it is never the branch.
 const COUNT_CAP = 256;
+// Belief-propagation decimation (for the largest puzzles, where line solving
+// leaves thousands of cells unknown and DFS thrashes): one weighted-line
+// call costs this many work units. A 5-iteration BP run on a 61x66 puzzle
+// makes 635 calls in ~165 ms, so at 8 units a call a run costs ~5,100 units
+// and a full decimation (~88 runs) fits the per-puzzle budget.
+const BP_LINE_WORK = 8;
+// Decimation fixes this many of the most confident cells per round.
+const DECIMATE_K = 8;
+// A cell is fixed when |belief| exceeds this.
+const DECIMATE_THRESH = 1.5;
+// BP iterations per decimation round (warm-started). Fewer fail: the beliefs
+// are too inaccurate and a wrong fix makes the grid unsatisfiable.
+const DECIMATE_ITERS = 5;
+// BP damping.
+const DECIMATE_DAMP = 0.5;
+// A puzzle only attempts decimation when probing leaves more than this many
+// cells unknown (the big puzzles leave ~4,000; the rest leave <= ~25).
+const DECIMATE_MIN_UNKNOWN = 300;
+// After decimation, the endgame search runs on the decimated grid only when
+// fewer than this many cells are still unknown.
+const DECIMATE_ENDGAME_MAX = 300;
+// Most BP runs a decimation attempt makes on one puzzle.
+const DECIMATE_MAX_RUNS = 110;
 
 interface Puzzle {
   width: number;
@@ -275,6 +303,78 @@ class LineWork {
     if (!rec(0, 0)) return null;
     return out.length > limit ? null : out;
   }
+}
+
+const NEG = -1e100;
+function logadd(a: number, b: number): number {
+  if (a <= NEG / 2) return b;
+  if (b <= NEG / 2) return a;
+  return a > b ? a + Math.log1p(Math.exp(b - a)) : b + Math.log1p(Math.exp(a - b));
+}
+// Weighted line: for each cell, the log of the total weight of the consistent
+// placements that fill it (margF) and that leave it empty (margE), where a
+// cell's weight is exp(lf) when filled and exp(le) when empty. Forward and
+// backward DP over the clue blocks in log space. Copied exactly from the
+// scratch implementation that solved a 60-70 puzzle; do not restructure it,
+// the decimation trajectory is chaotically sensitive to the beliefs.
+function weightedLine(clue: number[], lf: Float64Array, le: Float64Array): { margF: Float64Array; margE: Float64Array } {
+  const L = lf.length, k = clue.length;
+  const W = L + 1;
+  const F = new Float64Array((k + 1) * W).fill(NEG);
+  const B = new Float64Array((k + 1) * W).fill(NEG);
+  const preF = new Float64Array(W), preE = new Float64Array(W);
+  for (let i = 0; i < L; i++) { preF[i + 1] = preF[i] + lf[i]; preE[i + 1] = preE[i] + le[i]; }
+  for (let i = 0; i <= L; i++) F[i] = preE[i];
+  for (let j = 1; j <= k; j++) {
+    const len = clue[j - 1];
+    for (let i = 1; i <= L; i++) {
+      let v = F[j * W + i - 1] + le[i - 1];
+      const s = i - len;
+      if (s >= 0) {
+        let pre = NEG;
+        if (j === 1) pre = preE[s];
+        else if (s >= 1) pre = F[(j - 1) * W + s - 1] + le[s - 1];
+        if (pre > NEG / 2) v = logadd(v, pre + (preF[i] - preF[s]));
+      }
+      F[j * W + i] = v;
+    }
+  }
+  for (let i = 0; i <= L; i++) B[k * W + i] = preE[L] - preE[i];
+  for (let j = k - 1; j >= 0; j--) {
+    const len = clue[j];
+    for (let i = L - 1; i >= 0; i--) {
+      let v = B[j * W + i + 1] + le[i];
+      const e = i + len;
+      if (e <= L) {
+        let suf = NEG;
+        if (j === k - 1) suf = preE[L] - preE[e];
+        else if (e < L) suf = B[(j + 1) * W + e + 1] + le[e];
+        if (suf > NEG / 2) v = logadd(v, (preF[e] - preF[i]) + suf);
+      }
+      B[j * W + i] = v;
+    }
+  }
+  const margF = new Float64Array(L).fill(NEG);
+  const margE = new Float64Array(L).fill(NEG);
+  for (let c = 0; c < L; c++) {
+    for (let j = 0; j <= k; j++) margE[c] = logadd(margE[c], F[j * W + c] + le[c] + B[j * W + c + 1]);
+    for (let j = 0; j < k; j++) {
+      const len = clue[j];
+      for (let s = Math.max(0, c - len + 1); s <= Math.min(c, L - len); s++) {
+        const e = s + len;
+        let pre = NEG;
+        if (j === 0) pre = preE[s];
+        else if (s >= 1) pre = F[j * W + s - 1] + le[s - 1];
+        if (pre <= NEG / 2) continue;
+        let suf = NEG;
+        if (j === k - 1) suf = preE[L] - preE[e];
+        else if (e < L) suf = B[(j + 1) * W + e + 1] + le[e];
+        if (suf <= NEG / 2) continue;
+        margF[c] = logadd(margF[c], pre + (preF[e] - preF[s]) + suf);
+      }
+    }
+  }
+  return { margF, margE };
 }
 
 /** One puzzle's solver: propagation plus placement-count branching search. */
@@ -833,6 +933,150 @@ class Solver {
     }
   }
 
+  // Belief propagation: one weighted-line pass per row and per column, with
+  // warm-started messages carried in `state` across calls. Copied exactly
+  // from the scratch implementation that solved a 60-70 puzzle, including
+  // its line-length convention (weightedLine runs over the full lf array,
+  // length max(width, height)); do not "fix" that, the decimation trajectory
+  // is chaotically sensitive to the beliefs and this exact code is what was
+  // validated. Returns null when the work budget runs out mid-call.
+  private bpBeliefs(grid: Int8Array, iters: number, damp: number, state: { rowMsg: Float64Array; colMsg: Float64Array } | null, work: Work): { belief: Float64Array; rowMsg: Float64Array; colMsg: Float64Array } | null {
+    const { width: W, height: H, rows, cols } = this.p;
+    const BIG = 30;
+    const rowMsg = state ? state.rowMsg : new Float64Array(W * H);
+    const colMsg = state ? state.colMsg : new Float64Array(W * H);
+    const lf = new Float64Array(Math.max(W, H));
+    const le = new Float64Array(Math.max(W, H));
+    for (let it = 0; it < iters; it++) {
+      for (let y = 0; y < H; y++) {
+        for (let x = 0; x < W; x++) {
+          const c = y * W + x;
+          lf[x] = grid[c] === FILLED ? BIG : grid[c] === EMPTY ? -BIG : colMsg[c];
+          le[x] = 0;
+        }
+        work.count += BP_LINE_WORK;
+        if (work.count > work.limit) return null;
+        const { margF, margE } = weightedLine(rows[y], lf, le);
+        for (let x = 0; x < W; x++) {
+          const c = y * W + x;
+          const lo = (margF[x] - lf[x]) - (margE[x] - le[x]);
+          rowMsg[c] = damp * rowMsg[c] + (1 - damp) * Math.max(-BIG, Math.min(BIG, lo));
+        }
+      }
+      for (let x = 0; x < W; x++) {
+        for (let y = 0; y < H; y++) {
+          const c = y * W + x;
+          lf[y] = grid[c] === FILLED ? BIG : grid[c] === EMPTY ? -BIG : rowMsg[c];
+          le[y] = 0;
+        }
+        work.count += BP_LINE_WORK;
+        if (work.count > work.limit) return null;
+        const { margF, margE } = weightedLine(cols[x], lf, le);
+        for (let y = 0; y < H; y++) {
+          const c = y * W + x;
+          const lo = (margF[y] - lf[y]) - (margE[y] - le[y]);
+          colMsg[c] = damp * colMsg[c] + (1 - damp) * Math.max(-BIG, Math.min(BIG, lo));
+        }
+      }
+    }
+    const belief = new Float64Array(W * H);
+    for (let c = 0; c < W * H; c++) belief[c] = rowMsg[c] + colMsg[c];
+    return { belief, rowMsg, colMsg };
+  }
+
+  // BP-guided decimation with backtracking. Fixes the K most confident
+  // unknown cells per round (phase = belief sign), re-runs BP after each
+  // batch, and on contradiction pops batches and retries with one cell of
+  // the popped batch flipped. `grid` starts all-unknown and is mutated in
+  // place. Returns 'solved' (grid verified), 'stuck' (no confident cell
+  // left, round cap, or abort rule), 'contradiction' (unrepairable), or
+  // 'out' (work budget spent).
+  private decimate(grid: Int8Array, work: Work): Status {
+    const { width: W, height: H } = this.p;
+    const N = W * H;
+    let st = this.propagate(grid, work, null, null);
+    if (st !== 'stuck') return st;
+    const lockedVal = new Int8Array(N);
+    const batches: { before: Int8Array; cells: number[]; absB: number[] }[] = [];
+    let state: { rowMsg: Float64Array; colMsg: Float64Array } | null = null;
+    let repairs = 0, pops = 0;
+    for (let round = 0; round < DECIMATE_MAX_RUNS; round++) {
+      let unknown = 0;
+      for (let c = 0; c < N; c++) if (grid[c] === UNKNOWN) unknown++;
+      if (unknown === 0) return verify(this.p, grid) ? 'solved' : 'contradiction';
+      const bp = this.bpBeliefs(grid, DECIMATE_ITERS, DECIMATE_DAMP, state, work);
+      if (bp === null) return 'out';
+      state = { rowMsg: bp.rowMsg, colMsg: bp.colMsg };
+      const { belief } = bp;
+      const order: number[] = [];
+      for (let c = 0; c < N; c++) if (grid[c] === UNKNOWN) order.push(c);
+      order.sort((a, b) => Math.abs(belief[b]) - Math.abs(belief[a]) || a - b);
+      let batchCells: number[] = [];
+      for (const c of order) {
+        if (batchCells.length >= DECIMATE_K) break;
+        if (Math.abs(belief[c]) > DECIMATE_THRESH) batchCells.push(c);
+      }
+      if (batchCells.length === 0) {
+        if (order.length === 0 || Math.abs(belief[order[0]]) < 0.3) return 'stuck';
+        batchCells = [order[0]];
+      }
+      const before = grid.slice();
+      const absB = batchCells.map((c) => Math.abs(belief[c]));
+      for (const c of batchCells) grid[c] = belief[c] > 0 ? FILLED : EMPTY;
+      batches.push({ before, cells: batchCells, absB });
+      st = this.propagate(grid, work, null, null);
+      if (st === 'solved') return 'solved';
+      if (st === 'stuck') continue;
+      if (st === 'out') return 'out';
+      // Contradiction: repair by popping batches, flipping one cell each.
+      let recovered = false;
+      for (let pop = 0; pop < 40 && !recovered; pop++) {
+        const last = batches[batches.length - 1];
+        if (!last) break;
+        const idxs = last.cells.map((_, i) => i).sort((a, b) => last.absB[a] - last.absB[b]);
+        let flipped = false;
+        for (const i of idxs) {
+          const c = last.cells[i];
+          if (lockedVal[c] !== 0) continue;
+          const trial = last.before.slice();
+          for (let j = 0; j < last.cells.length; j++) {
+            const cc = last.cells[j];
+            trial[cc] = belief[cc] > 0 ? FILLED : EMPTY;
+          }
+          trial[c] = belief[c] > 0 ? EMPTY : FILLED;
+          repairs++;
+          // Abort rule: a healthy decimation repairs rarely (the validated
+          // solve needed 3 repairs in 88 rounds); a thrashing one repairs
+          // on almost every round, so stop it early and save the budget.
+          if (repairs > 4 + Math.floor(round / 10)) return 'contradiction';
+          const tst = this.propagate(trial, work, null, null);
+          if (tst === 'out') return 'out';
+          if (tst !== 'contradiction') {
+            grid.set(trial);
+            lockedVal[c] = trial[c];
+            const ci = last.cells.indexOf(c);
+            last.cells.splice(ci, 1);
+            last.absB.splice(ci, 1);
+            flipped = true;
+            break;
+          }
+        }
+        if (flipped) { recovered = true; break; }
+        grid.set(last.before);
+        for (let c = 0; c < N; c++) if (lockedVal[c] !== 0) grid[c] = lockedVal[c];
+        batches.pop();
+        pops++;
+        if (pops > 4) return 'contradiction';
+        const pst = this.propagate(grid, work, null, null);
+        if (pst === 'out') return 'out';
+        if (pst === 'solved') return 'solved';
+        if (pst !== 'contradiction') { recovered = true; break; }
+      }
+      if (!recovered) return 'contradiction';
+    }
+    return 'stuck';
+  }
+
   solve(work: Work): { grid: Int8Array; solved: boolean } {
     const grid = new Int8Array(this.p.width * this.p.height);
     // Full probing once at the root: on the 40-50 puzzles it settles all but
@@ -841,6 +1085,29 @@ class Solver {
     const pr = this.probeFull(grid, work);
     if (pr === 'solved') return { grid, solved: true };
     if (pr === 'contradiction' || pr === 'out') return { grid, solved: false };
+    // The largest puzzles leave thousands of cells unknown after probing and
+    // DFS thrashes there. Try BP-guided decimation on a fresh grid (decimate
+    // starts from line solving alone, exactly as validated in scratch; the
+    // probed grid is kept pristine for the DFS fallback, since a wrongly
+    // fixed cell can make the decimated state globally unsatisfiable without
+    // any local contradiction).
+    let unknown = 0;
+    for (let c = 0; c < grid.length; c++) if (grid[c] === UNKNOWN) unknown++;
+    if (unknown > DECIMATE_MIN_UNKNOWN) {
+      const decGrid = new Int8Array(this.p.width * this.p.height);
+      const dec = this.decimate(decGrid, work);
+      if (dec === 'solved') return { grid: decGrid, solved: true };
+      if (dec === 'stuck') {
+        let decUnknown = 0;
+        for (let c = 0; c < decGrid.length; c++) if (decGrid[c] === UNKNOWN) decUnknown++;
+        if (decUnknown < DECIMATE_ENDGAME_MAX) {
+          const est = this.dfs(decGrid, work, null, null);
+          if (est === 'solved') return { grid: decGrid, solved: true };
+        }
+      }
+      // Decimation failed, or its endgame proved the decimated state unsat:
+      // fall through to DFS on the pristine probed grid (v2 behaviour).
+    }
     const st = this.dfs(grid, work, null, null);
     return { grid, solved: st === 'solved' };
   }
