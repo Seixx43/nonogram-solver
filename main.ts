@@ -1,5 +1,6 @@
 // Nonogram solver: exact line solving by dynamic programming, propagation to a
-// fixed point, placement probing on the line with the fewest consistent
+// fixed point, full probing at the root (every unknown cell tried both ways,
+// to a fixed point), placement probing on the line with the fewest consistent
 // placements, and depth-first search over the placements that survive probing.
 //
 // Every budget is counted in work units (one line solved, or one placement
@@ -26,7 +27,7 @@ const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 // be solvable (the hardest solved one needed ~350,000) while the puzzles
 // that resist it need far more than any budget that fits the wall.
 const PER_PUZZLE_BUDGET = 600000;
-const TOTAL_BUDGET = 1400000;
+const TOTAL_BUDGET = 1000000;
 // Branch on a line only when it has at most this many placements; above it,
 // branch on one of its cells instead.
 const BRANCH_MAX = 128;
@@ -338,10 +339,16 @@ class Solver {
         colQ.push(x);
       }
     };
-    if (seedRows) for (let y = 0; y < H; y++) if (seedRows[y]) pushR(y);
-    else for (let y = 0; y < H; y++) pushR(y);
-    if (seedCols) for (let x = 0; x < W; x++) if (seedCols[x]) pushC(x);
-    else for (let x = 0; x < W; x++) pushC(x);
+    if (seedRows) {
+      for (let y = 0; y < H; y++) if (seedRows[y]) pushR(y);
+    } else {
+      for (let y = 0; y < H; y++) pushR(y);
+    }
+    if (seedCols) {
+      for (let x = 0; x < W; x++) if (seedCols[x]) pushC(x);
+    } else {
+      for (let x = 0; x < W; x++) pushC(x);
+    }
     while (rowQ.length > 0 || colQ.length > 0) {
       while (rowQ.length > 0) {
         const y = rowQ.pop()!;
@@ -504,6 +511,85 @@ class Solver {
     }
     if (!progress) return { status: 'stuck', seedsR: null, seedsC: null };
     return { status: 'progress', seedsR, seedsC };
+  }
+
+  /**
+   * Full probing to a fixed point (the kit's `probe`, ported to the
+   * incremental propagator): line solving, then every unknown cell tried
+   * filled and empty, repeatedly, until a full pass moves nothing. A value
+   * that contradicts is ruled out and the surviving trial's whole propagated
+   * grid is adopted (the trial's cascade is all forced, not just the one
+   * cell); cells both trials agree on are set. Returns 'solved' when a trial
+   * solves the puzzle, 'contradiction' when both values of a cell contradict,
+   * 'out' when the work budget runs out, 'stuck' otherwise. On the 40-50
+   * puzzles this settles all but ~25 cells; on the 60-70 puzzles it moves
+   * almost nothing, so it is run once at the root, never at search nodes.
+   */
+  private probeFull(grid: Int8Array, work: Work): Status {
+    const { width: W, height: H } = this.p;
+    const st0 = this.propagate(grid, work, null, null);
+    if (st0 !== 'stuck') return st0;
+    const trialA = new Int8Array(grid.length);
+    const trialB = new Int8Array(grid.length);
+    for (let moved = true; moved; ) {
+      moved = false;
+      for (let cell = 0; cell < grid.length; cell++) {
+        if (grid[cell] !== UNKNOWN) continue;
+        const y = (cell / W) | 0;
+        const x = cell % W;
+        trialA.set(grid);
+        trialA[cell] = FILLED;
+        const sRA = new Uint8Array(H);
+        const sCA = new Uint8Array(W);
+        sRA[y] = 1;
+        sCA[x] = 1;
+        this.probeTrials++;
+        const aStatus = this.propagate(trialA, work, sRA, sCA);
+        if (aStatus === 'out') return 'out';
+        if (aStatus === 'solved') {
+          grid.set(trialA);
+          return 'solved';
+        }
+        trialB.set(grid);
+        trialB[cell] = EMPTY;
+        const sRB = new Uint8Array(H);
+        const sCB = new Uint8Array(W);
+        sRB[y] = 1;
+        sCB[x] = 1;
+        this.probeTrials++;
+        const bStatus = this.propagate(trialB, work, sRB, sCB);
+        if (bStatus === 'out') return 'out';
+        if (bStatus === 'solved') {
+          grid.set(trialB);
+          return 'solved';
+        }
+        if (aStatus === 'contradiction' && bStatus === 'contradiction') return 'contradiction';
+        if (aStatus === 'contradiction' || bStatus === 'contradiction') {
+          grid.set(aStatus === 'contradiction' ? trialB : trialA);
+          moved = true;
+          continue;
+        }
+        let changed = false;
+        const seedR = new Uint8Array(H);
+        const seedC = new Uint8Array(W);
+        for (let i = 0; i < grid.length; i++) {
+          if (grid[i] === UNKNOWN && trialA[i] !== UNKNOWN && trialA[i] === trialB[i]) {
+            grid[i] = trialA[i];
+            seedR[(i / W) | 0] = 1;
+            seedC[i % W] = 1;
+            changed = true;
+          }
+        }
+        if (changed) {
+          moved = true;
+          const r = this.propagate(grid, work, seedR, seedC);
+          if (r === 'out') return 'out';
+          if (r === 'solved') return 'solved';
+          if (r === 'contradiction') return 'contradiction';
+        }
+      }
+    }
+    return 'stuck';
   }
 
   /** Depth-first search: propagate, probe the most constrained line, then branch. */
@@ -749,6 +835,12 @@ class Solver {
 
   solve(work: Work): { grid: Int8Array; solved: boolean } {
     const grid = new Int8Array(this.p.width * this.p.height);
+    // Full probing once at the root: on the 40-50 puzzles it settles all but
+    // ~25 cells, so the search below finishes them; on the 60-70 puzzles it
+    // moves almost nothing and the search spends the budget as before.
+    const pr = this.probeFull(grid, work);
+    if (pr === 'solved') return { grid, solved: true };
+    if (pr === 'contradiction' || pr === 'out') return { grid, solved: false };
     const st = this.dfs(grid, work, null, null);
     return { grid, solved: st === 'solved' };
   }
